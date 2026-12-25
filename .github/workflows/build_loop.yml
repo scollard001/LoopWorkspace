@@ -17,7 +17,7 @@ env:
 jobs:
   # use a single runner for these sequential steps
   check_status:
-    runs-on: ubuntu-26.04
+    runs-on: ubuntu-24.04
     name: Check status to decide whether to build
     permissions:
       contents: write
