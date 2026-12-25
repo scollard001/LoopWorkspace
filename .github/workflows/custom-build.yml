@@ -1,0 +1,204 @@
+name: custom-build
+run-name: Custom Build Loop (${{ github.ref_name }})
+# Manual alternative to the original scheduled workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the signed build to TestFlight
+        type: boolean
+        default: true
+      allow_certificate_revocation:
+        description: Allow certificate revocation if existing renewal policy requires it
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: custom-loop-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Validate, sign, build and publish (single runner)
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
+      TEAMID: ${{ secrets.TEAMID }}
+      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+      FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+      FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+      FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+      FASTLANE_SKIP_UPDATE_CHECK: "true"
+    steps:
+      - name: Validate GitHub access and private Match-Secrets repository
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_PAT" ]]; then
+            echo "::error::GH_PAT is missing."
+            exit 1
+          fi
+          gh api user --silent
+          visibility=$(gh repo view "$GITHUB_REPOSITORY_OWNER/Match-Secrets" --json visibility --jq '.visibility')
+          if [[ "$visibility" != "PRIVATE" ]]; then
+            echo "::error::Match-Secrets must be private. Run the original Validate Secrets workflow if setup is incomplete."
+            exit 1
+          fi
+
+      - name: Validate signing credentials
+        run: |
+          set -euo pipefail
+          for key in TEAMID MATCH_PASSWORD FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::$key is missing."
+              exit 1
+            fi
+          done
+          [[ "$TEAMID" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::Invalid TEAMID format."; exit 1; }
+          [[ "$FASTLANE_KEY_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo "::error::Invalid FASTLANE_KEY_ID format."; exit 1; }
+          [[ "$FASTLANE_ISSUER_ID" =~ ^\{?[A-Fa-f0-9]{8}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{4}-[A-Fa-f0-9]{12}\}?$ ]] || { echo "::error::Invalid FASTLANE_ISSUER_ID format."; exit 1; }
+          printf '%s\n' "$FASTLANE_KEY" | openssl pkcs8 -nocrypt >/dev/null
+
+      - name: Select and verify Xcode
+        run: |
+          set -euo pipefail
+          sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version
+
+      - name: Checkout selected revision and submodules
+        uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.GH_PAT }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Customize Loop
+        run: |
+          shopt -s nullglob
+          patches=(./patches/*)
+          if (( ${#patches[@]} )); then
+            git apply "${patches[@]}" --allow-empty -v --whitespace=fix
+          fi
+
+      - name: Install project dependencies once
+        run: bundle install
+
+      - name: Patch bundled Fastlane Match table output
+        run: |
+          set -euo pipefail
+          TABLE_PRINTER_PATH=$(bundle exec ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
+          if [[ ! -f "$TABLE_PRINTER_PATH" ]]; then
+            echo "::error::table_printer.rb not found."
+            exit 1
+          fi
+          sed -i "" '/puts(Terminal::Table.new(params))/d' "$TABLE_PRINTER_PATH"
+
+      - name: Sync clock
+        run: sudo sntp -sS time.windows.com
+
+      # Create one temporary keychain; subsequent Fastlane processes reuse it.
+      # The build lane runs readonly, while certs/nuke_certs set their own mode.
+      - name: Initialize shared temporary signing keychain
+        run: |
+          set -euo pipefail
+          bundle exec fastlane run setup_ci timeout:0 keychain_name:fastlane_tmp_keychain
+          {
+            echo "MATCH_KEYCHAIN_NAME=fastlane_tmp_keychain"
+            echo "MATCH_KEYCHAIN_PASSWORD="
+            echo "MATCH_READONLY=true"
+          } >> "$GITHUB_ENV"
+
+      - name: Validate Fastlane secrets
+        run: |
+          set -euo pipefail
+          if bundle exec fastlane validate_secrets 2>&1 | tee "$RUNNER_TEMP/fastlane-validation.log"; then
+            exit 0
+          fi
+          if grep -q "Couldn't decrypt the repo" "$RUNNER_TEMP/fastlane-validation.log"; then
+            echo "::error::Match-Secrets decryption failed. Verify MATCH_PASSWORD."
+          elif grep -q -e "required agreement" -e "license agreement" "$RUNNER_TEMP/fastlane-validation.log"; then
+            echo "::error::Review and accept any updated Apple Developer agreements."
+          elif grep -q "Your certificate .* is not valid" "$RUNNER_TEMP/fastlane-validation.log"; then
+            echo "::notice::The signing certificate is invalid or expired; checking renewal policy."
+            exit 0
+          else
+            echo "::error::Fastlane validation failed. Review this step's log."
+          fi
+          exit 1
+
+      - name: Check or create distribution certificates and profiles
+        id: certs
+        run: |
+          if bundle exec fastlane certs; then
+            echo "failed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Evaluate certificate renewal policy
+        id: renewal
+        env:
+          CERTS_FAILED: ${{ steps.certs.outputs.failed }}
+          ENABLE_NUKE_CERTS: ${{ vars.ENABLE_NUKE_CERTS }}
+          FORCE_NUKE_CERTS: ${{ vars.FORCE_NUKE_CERTS }}
+          ALLOW_REVOCATION: ${{ inputs.allow_certificate_revocation }}
+        run: |
+          set -euo pipefail
+          rm -f fastlane/new_certificate_needed.txt
+          bundle exec fastlane check_and_renew_certificates
+          status_file=fastlane/new_certificate_needed.txt
+          if [[ ! -f "$status_file" ]]; then
+            echo "::error::Certificate status was not produced."
+            exit 1
+          fi
+          status=$(tr -d '\r\n' < "$status_file")
+          if [[ "$status" != "true" && "$status" != "false" ]]; then
+            echo "::error::Unexpected certificate status."
+            exit 1
+          fi
+          enable=$(printf '%s' "$ENABLE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')
+          force=$(printf '%s' "$FORCE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')
+          if [[ "$force" == "true" || ( "$status" == "true" && "$enable" == "true" ) ]]; then
+            if [[ "$ALLOW_REVOCATION" != "true" ]]; then
+              echo "::error::Certificate renewal policy requires revocation. Review the impact on other apps and explicitly allow revocation when starting a new run."
+              exit 1
+            fi
+            echo "required=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$status" == "true" || "$CERTS_FAILED" == "true" ]]; then
+            echo "::error::Signing certificates are not usable and renewal is not authorized. Review certificate setup."
+            exit 1
+          else
+            echo "required=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Renew certificates when authorized
+        if: steps.renewal.outputs.required == 'true'
+        run: |
+          set -euo pipefail
+          bundle exec fastlane nuke_certs
+          bundle exec fastlane certs
+          echo "::warning::Distribution certificates and provisioning profiles were revoked and recreated. Other apps using these certificates may require regeneration for future builds."
+
+      - name: Fastlane Build and Archive
+        env:
+          MATCH_READONLY: "true"
+        run: bundle exec fastlane build_loop
+
+      - name: Upload build log, IPA and symbol artifacts
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: custom-build-artifacts
+          path: |
+            artifacts
+            buildlog
+          if-no-files-found: ignore
+
+      - name: Upload to TestFlight
+        if: success() && inputs.publish
+        run: bundle exec fastlane release
